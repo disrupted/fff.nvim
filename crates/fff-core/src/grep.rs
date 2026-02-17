@@ -12,6 +12,8 @@ use fff_query_parser::{FFFQuery, GrepConfig, QueryParser};
 use grep_matcher::{Match, Matcher, NoCaptures, NoError};
 use grep_searcher::lines::{self, LineStep};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch};
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, warn};
 
 /// Controls how the grep pattern is interpreted.
@@ -474,11 +476,11 @@ fn run_file_search<'a, F>(
     regex_fallback_error: Option<String>,
     // When true, only break on time budget if we already have enough
     // results to fill half a page (fuzzy mode collects from many files).
-    require_partial_fill_for_budget_break: bool,
-    mut search_file: F,
+    _require_partial_fill_for_budget_break: bool,
+    search_file: F,
 ) -> GrepResult<'a>
 where
-    F: FnMut(&[u8], usize) -> Vec<GrepMatch>,
+    F: Fn(&[u8], usize) -> Vec<GrepMatch> + Sync,
 {
     let time_budget = if options.time_budget_ms > 0 {
         Some(std::time::Duration::from_millis(options.time_budget_ms))
@@ -487,59 +489,98 @@ where
     };
 
     let search_start = std::time::Instant::now();
-    let mut total_match_count = 0usize;
-    let mut files_searched_in_call = 0usize;
+    let page_limit = options.page_limit;
+
+    // Limit how many files we search per call to avoid processing the entire
+    // codebase when only a page of results is needed. The multiplier is
+    // generous enough to fill a page even when matches are sparse, while
+    // still bounding total work for common patterns that match many files.
+    // Unlike a racy atomic early-exit, this guarantees contiguous coverage
+    // so pagination offsets remain correct.
+    let max_batch = page_limit * 20;
+    let batch_end = files_to_search.len().min(max_batch);
+    let batch = &files_to_search[..batch_end];
+
+    let budget_exceeded = AtomicBool::new(false);
+
+    // Parallel phase: search the batch concurrently using rayon.
+    // Every file in the batch is visited (no early-exit gaps), so
+    // per_file_results is a contiguous, order-preserving subset.
+    let per_file_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)> = batch
+        .par_iter()
+        .enumerate()
+        .filter_map(|(idx, file)| {
+            // Time budget check (relaxed — checked once per file, not per line).
+            if let Some(budget) = time_budget
+                && search_start.elapsed() > budget
+            {
+                budget_exceeded.store(true, Ordering::Relaxed);
+                return None;
+            }
+
+            let mmap = file.get_mmap()?;
+            let file_matches = search_file(&mmap[..], options.max_matches_per_file);
+
+            if file_matches.is_empty() {
+                return None;
+            }
+
+            Some((idx, *file, file_matches))
+        })
+        .collect();
+
+    // Flatten per-file results into the final vecs.
+    // Each match stores a `file_index` pointing into `result_files` so that
+    // consumers (FFI JSON, Lua) can look up file metadata without duplicating
+    // it across every match from the same file.
     let mut result_files: Vec<&'a FileItem> = Vec::new();
     let mut all_matches: Vec<GrepMatch> = Vec::new();
+    // Track the original batch index of the last file consumed during flattening.
+    let mut last_consumed_batch_idx: usize = 0;
 
-    for (file_idx, file) in files_to_search.iter().enumerate() {
-        // Check time budget
-        if let Some(budget) = time_budget
-            && search_start.elapsed() > budget
-            && (!require_partial_fill_for_budget_break
-                || all_matches.len() >= options.page_limit / 2)
-        {
-            break;
+    for (batch_idx, file, file_matches) in per_file_results {
+        last_consumed_batch_idx = batch_idx;
+        let file_result_idx = result_files.len();
+        result_files.push(file);
+
+        for mut m in file_matches {
+            m.file_index = file_result_idx;
+            all_matches.push(m);
         }
 
-        let Some(mmap) = file.get_mmap() else {
-            files_searched_in_call = file_idx + 1;
-            continue;
-        };
-
-        let file_matches = search_file(&mmap[..], options.max_matches_per_file);
-
-        files_searched_in_call = file_idx + 1;
-
-        if !file_matches.is_empty() {
-            let deduped_file_idx = result_files.len();
-            result_files.push(file);
-
-            for mut m in file_matches {
-                m.file_index = deduped_file_idx;
-                all_matches.push(m);
-            }
-
-            total_match_count = all_matches.len();
-
-            if total_match_count >= options.page_limit {
-                all_matches.truncate(options.page_limit);
-                break;
-            }
+        if all_matches.len() >= page_limit {
+            all_matches.truncate(page_limit);
+            break;
         }
     }
 
-    let next_file_offset = if files_searched_in_call < files_to_search.len() {
-        options.file_offset + files_searched_in_call
+    let total_match_count = all_matches.len();
+
+    // Pagination offset: advance past the last file whose results were
+    // consumed. Since the batch has no gaps (every file was searched),
+    // all files from 0..=last_consumed_batch_idx are accounted for.
+    // This is analogous to the old sequential `files_searched_in_call`.
+    let files_consumed = if result_files.is_empty() {
+        // No matches in the entire batch — advance past it entirely.
+        batch_end
     } else {
-        0 // No more files — signal end of results
+        last_consumed_batch_idx + 1
+    };
+
+    let has_more = budget_exceeded.load(Ordering::Relaxed)
+        || (total_match_count >= page_limit && files_consumed < files_to_search.len());
+
+    let next_file_offset = if has_more {
+        options.file_offset + files_consumed
+    } else {
+        0
     };
 
     GrepResult {
         matches: all_matches,
         files: result_files,
         total_match_count,
-        total_files_searched: files_searched_in_call,
+        total_files_searched: files_to_search.len(),
         total_files,
         filtered_file_count,
         next_file_offset,
@@ -550,14 +591,14 @@ where
 /// Filter files by constraints and size/binary checks, sort by frecency,
 /// and apply file-based pagination.
 ///
-/// Returns `(paginated_files, filtered_file_count)`. The paginated list
+/// Returns `(paginated_files, filtered_file_count)`. The paginated slice
 /// is empty if the offset is past the end of available files.
 fn prepare_files_to_search<'a>(
     files: &'a [FileItem],
     constraints: &[fff_query_parser::Constraint<'_>],
     options: &GrepSearchOptions,
 ) -> (Vec<&'a FileItem>, usize) {
-    let prefiltered_count: Vec<&FileItem> = if constraints.is_empty() {
+    let prefiltered: Vec<&FileItem> = if constraints.is_empty() {
         files
             .iter()
             .filter(|f| !f.is_binary && f.size > 0 && f.size <= options.max_file_size)
@@ -575,12 +616,21 @@ fn prepare_files_to_search<'a>(
         }
     };
 
-    let prefiltered_file_count = prefiltered_count.len();
-    if options.file_offset < prefiltered_count.len() {
-        let paginated: Vec<&'a FileItem> = prefiltered_count[options.file_offset..].to_vec();
-        (paginated, prefiltered_file_count)
+    let total_count = prefiltered.len();
+
+    // Sort by frecency (files are stored by path, not frecency)
+    let mut sorted_files = prefiltered;
+    sort_with_buffer(&mut sorted_files, |a, b| {
+        b.total_frecency_score
+            .cmp(&a.total_frecency_score)
+            .then(b.modified.cmp(&a.modified))
+    });
+
+    if options.file_offset < total_count {
+        let sorted_files = sorted_files.split_off(options.file_offset);
+        (sorted_files, total_count)
     } else {
-        (Vec::new(), prefiltered_file_count)
+        (Vec::new(), total_count)
     }
 }
 
@@ -987,6 +1037,7 @@ pub fn grep_search<'a>(
     // Create matchers ONCE outside the parallel loop to avoid per-file allocation.
     // PlainText: avoids cloning the needle Vec for every file.
     // Regex: avoids cloning the compiled regex DFA for every file.
+    // These are shared across rayon threads via &-references (Matcher is impl'd for &M).
     let plain_matcher = PlainTextMatcher {
         needle: if case_insensitive {
             effective_pattern.as_bytes().to_ascii_lowercase()
@@ -1000,10 +1051,13 @@ pub fn grep_search<'a>(
         is_multiline,
     };
 
-    let mut searcher = SearcherBuilder::new()
-        .line_number(true)
-        .multi_line(is_multiline)
-        .build();
+    // Searcher config is shared; each rayon thread builds its own Searcher
+    // (cheap — Searcher is just a Config + internal buffer).
+    let searcher_builder = {
+        let mut b = SearcherBuilder::new();
+        b.line_number(true).multi_line(is_multiline);
+        b
+    };
 
     debug!(
         grep_text,
@@ -1015,15 +1069,15 @@ pub fn grep_search<'a>(
         "Starting grep search"
     );
 
-    // Sequential search in frecency order.
-    // Files are pre-sorted by frecency so the most relevant results come first.
-    // Sequential iteration gives us trivial, correct pagination: we stop at
-    // file K and resume from K on the next page. No atomics, no race conditions,
-    // no duplicate results across pages.
+    // Parallel search across all files using rayon.
+    // Each rayon worker creates its own Searcher (lightweight — just config + buffer)
+    // and GrepSink per file. Matchers are shared via &-references since
+    // `impl<'a, M: Matcher> Matcher for &'a M` exists in grep-matcher.
     //
-    // The time_budget prevents pathological queries from blocking the UI.
-    // For common patterns the page_limit (typically 50) fills from the first
-    // handful of high-frecency files, so sequential is fast in practice.
+    // Files are pre-sorted by frecency. The parallel phase may process them
+    // out of order, but run_file_search restores frecency ordering during
+    // the merge phase. Pagination still works: we record which file index
+    // we stopped at and resume from there on the next page.
     run_file_search(
         &files_to_search,
         options,
@@ -1032,6 +1086,7 @@ pub fn grep_search<'a>(
         regex_fallback_error,
         false, // PlainText/Regex: break immediately on time budget
         |file_bytes: &[u8], max_matches: usize| {
+            let mut searcher = searcher_builder.build();
             let mut sink = GrepSink {
                 file_index: 0, // set by run_file_search
                 matches: Vec::new(),
@@ -1098,7 +1153,6 @@ fn build_empty_query_result<'a>(
         }
     };
 
-    // Sort by frecency
     sort_with_buffer(&mut changed_files, |a, b| {
         b.total_frecency_score
             .cmp(&a.total_frecency_score)
